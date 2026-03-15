@@ -3,7 +3,8 @@ import PackageDescription
 
 let package = Package(
     name: "Nudge",
-    platforms: [.macOS(.v14), .iOS(.v15)],
+    // ActivityKit (Live Activities) requires iOS 16.1+.
+    platforms: [.macOS(.v14), .iOS("16.1")],
     targets: [
         .executableTarget(
             name: "Nudge",

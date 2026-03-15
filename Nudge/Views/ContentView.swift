@@ -1,36 +1,33 @@
 import SwiftUI
 
 // MARK: - ContentView
-// The main screen that composes the Dynamic Island simulation and the
-// emote button bar at the bottom.
+// The main screen. Owns the local animation state and delegates all
+// Live Activity updates to `EmoteActivityManager`.
 //
-// How state drives the view:
-// ──────────────────────────
-// `ContentView` owns a single `@State` property (`state`) of type
-// `EmoteAttributes.ContentState`. This is the **source of truth**.
+// Data flow:
+// ──────────
+//  1. User taps an emoji button  →  `sendEmote(_:)` is called.
+//  2. Local `@State` is updated  →  `EmoteIslandView` animates (in-app preview).
+//  3. `EmoteActivityManager.sendEmote` is called  →  Dynamic Island updates.
+//  4. After 2.5 s, both the local state and the Live Activity are reset to idle.
 //
-// • Tapping a button calls `sendEmote(_:)` which sets `state.currentEmote`.
-// • SwiftUI detects the mutation and re-renders the view tree.
-// • `EmoteIslandView` receives the new `currentEmote` and transitions
-//   from idle → active (or vice versa) with spring animations.
-// • After 2.5 seconds a scheduled closure clears `currentEmote` back to nil,
-//   triggering another re-render that contracts the island.
-//
-// This one-way data flow (State → View) keeps the UI predictable and
-// eliminates manual synchronisation bugs.
+//  Deep-link path (emoji buttons inside the expanded Dynamic Island):
+//  ──────────────────────────────────────────────────────────────────
+//  The expanded island emoji picker fires `nudge://send-emote/<emoji>` links.
+//  `.onOpenURL` intercepts them and calls `sendEmote(_:)` so both the in-app
+//  view and the Live Activity stay synchronised.
 
 struct ContentView: View {
-    // `@State` makes `state` a source of truth owned by this view.
-    // Any mutation triggers a view update, which flows the new
-    // `currentEmote` down into `EmoteIslandView`.
-    @State private var state = EmoteAttributes.ContentState(currentEmote: nil)
 
-    // The palette of emotes the user can tap to "send".
+    // Local state drives the in-app island animation.
+    @State private var currentEmote: String?
+
+    // The palette shown in the main-screen button bar.
     private let emotes = ["👋", "❤️", "😂", "🔥", "👏"]
 
     var body: some View {
         ZStack {
-            // Full-screen gradient background.
+            // ── Full-screen gradient background ──
             LinearGradient(
                 colors: [
                     Color(red: 0.07, green: 0.07, blue: 0.12),
@@ -42,11 +39,8 @@ struct ContentView: View {
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // ── Dynamic Island (pinned near the top) ──
-                EmoteIslandView(currentEmote: state.currentEmote)
-                    // `.padding(.top, 8)` — adds 8 points of space above the
-                    // island so it sits just below the status bar, mimicking
-                    // the real Dynamic Island's position on hardware.
+                // ── Simulated Dynamic Island pill ──
+                EmoteIslandView(currentEmote: currentEmote)
                     .padding(.top, 8)
 
                 Spacer()
@@ -55,8 +49,6 @@ struct ContentView: View {
                 Text("Tap an emote to nudge")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.5))
-                    // `.padding(.bottom, 12)` — pushes the label 12pt above
-                    // the button row for visual breathing room.
                     .padding(.bottom, 12)
 
                 // ── Emote button bar ──
@@ -66,54 +58,55 @@ struct ContentView: View {
                             sendEmote(emote)
                         } label: {
                             Text(emote)
-                                // `.font(.system(size: 36))` — sizes each emoji
-                                // to 36pt, making buttons easily tappable.
                                 .font(.system(size: 36))
-                                // `.frame(width:height:)` — gives every button
-                                // a consistent 56×56pt tap target regardless
-                                // of the emoji's intrinsic size.
                                 .frame(width: 56, height: 56)
-                                .background(
-                                    Circle()
-                                        .fill(.white.opacity(0.08))
-                                )
+                                .background(Circle().fill(.white.opacity(0.08)))
                         }
-                        // Disable while an emote is already playing to prevent
-                        // overlapping animations / timer conflicts.
-                        .disabled(state.currentEmote != nil)
-                        .opacity(state.currentEmote != nil ? 0.4 : 1)
+                        .disabled(currentEmote != nil)
+                        .opacity(currentEmote != nil ? 0.4 : 1)
                     }
                 }
-                // `.padding()` — adds the system-default inset (16pt) on all
-                // four sides, keeping buttons away from screen edges.
                 .padding()
-                // `.padding(.bottom, 20)` — extra bottom spacing so the row
-                // clears the home indicator on notched/island devices.
                 .padding(.bottom, 20)
             }
+        }
+        // ── Start the Live Activity when the app appears ──
+        .task {
+            EmoteActivityManager.shared.startActivity()
+        }
+        // ── Handle deep links fired by the expanded Dynamic Island emoji picker ──
+        // URL format:  nudge://send-emote/<percent-encoded-emoji>
+        // Example:     nudge://send-emote/%F0%9F%94%A5   →  🔥
+        .onOpenURL { url in
+            guard
+                url.scheme == "nudge",
+                url.host   == "send-emote",
+                let rawEmoji = url.pathComponents.last,
+                let emoji    = rawEmoji.removingPercentEncoding
+            else { return }
+
+            sendEmote(emoji)
         }
     }
 
     // MARK: - Emote Logic
-    // Simulates "sending" an emote locally (no networking):
-    //  1. Set `state.currentEmote` → island expands (animated by SwiftUI).
-    //  2. After 2.5 seconds, clear it → island contracts back to idle.
-    //
-    // Because `state` is `@State`, each mutation triggers a re-render,
-    // and the `.animation` modifier on `EmoteIslandView` interpolates
-    // the transition automatically.
+
+    /// Sends an emote locally (spring animation) **and** pushes it to the
+    /// Live Activity so the real Dynamic Island reflects the same state.
     private func sendEmote(_ emote: String) {
-        // `withAnimation` wraps the state change in an explicit animation
-        // transaction, ensuring SwiftUI animates the resulting view diff
-        // even if the implicit `.animation` modifier weren't present.
+        // 1. Animate the in-app island pill.
         withAnimation(.spring(response: 0.45, dampingFraction: 0.7)) {
-            state.currentEmote = emote
+            currentEmote = emote
         }
 
-        // Schedule the dismiss after 2.5 seconds.
+        // 2. Push the update to ActivityKit (Dynamic Island + Lock Screen).
+        EmoteActivityManager.shared.sendEmote(emote)
+
+        // 3. Schedule the dismiss — EmoteActivityManager handles its own timer,
+        //    so we only need to clear the local @State here.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             withAnimation(.spring(response: 0.45, dampingFraction: 0.7)) {
-                state.currentEmote = nil
+                currentEmote = nil
             }
         }
     }
